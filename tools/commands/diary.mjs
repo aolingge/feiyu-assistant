@@ -31,8 +31,20 @@ const HOME = (process.env.USERPROFILE || process.env.HOME || '/')
 const DIARY = dshPath('whale-diary.md')
 const QUOTA = path.join(HOME, '.bili-ai', 'quota.json')
 const LOG = dshPath('whale-log.jsonl')
-const today = () => new Date().toLocaleDateString('sv-SE')
-const hhmm = (iso) => String(iso).slice(11, 16)
+const dayOf = date => date.toLocaleDateString('sv-SE')
+const pad2 = n => String(n).padStart(2, '0')
+function localStamp(iso) {
+  const d = new Date(iso)
+  return Number.isFinite(d.getTime()) ? `${dayOf(d)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : ''
+}
+function countOption(name, fallback, min) {
+  const value = opt[name]
+  if (value === undefined) return fallback
+  const n = Number(value)
+  if (typeof value === 'string' && /^\d+$/.test(value) && Number.isSafeInteger(n) && n >= min) return n
+  console.error(`--${name} 必须是${min === 0 ? '非负' : '正'}整数`)
+  process.exit(2)
+}
 
 if (cmd === 'log') {
   const kind = opt._a ?? 'event'
@@ -43,22 +55,27 @@ if (cmd === 'log') {
 }
 
 if (cmd === 'tail') {
-  const n = Number(opt.n ?? 20)
+  const n = countOption('n', 20, 0)
+  if (n === 0) process.exit(0)
   let lines = []
   try { lines = fs.readFileSync(LOG, 'utf8').trim().split(/\r?\n/).filter(Boolean) } catch {}
   if (!lines.length) { console.log('（还没有事件记录）'); process.exit(0) }
   for (const l of lines.slice(-n)) {
-    try { const e = JSON.parse(l); console.log(`  ${String(e.at).slice(0, 16).replace('T', ' ')}  ${e.kind}  ${e.target ?? ''}  ${e.note ?? ''}`) }
+    try { const e = JSON.parse(l); console.log(`  ${localStamp(e.at)}  ${e.kind}  ${e.target ?? ''}  ${e.note ?? ''}`) }
     catch { console.log('  ' + l) }
   }
   process.exit(0)
 }
 
 if (cmd === 'show' || !cmd) {
-  const days = Number(opt.days ?? 1)
-  const since = new Date(Date.now() - (days - 1) * 86400000).toLocaleDateString('sv-SE')
+  const days = countOption('days', 1, 1)
+  const now = new Date(), today = dayOf(now), first = new Date(now.getTime())
+  // Calendar days can have 23 or 25 hours across a daylight-saving transition.
+  first.setDate(first.getDate() - (days - 1))
+  if (!Number.isFinite(first.getTime())) { console.error('--days 超出支持的日期范围'); process.exit(2) }
+  const since = dayOf(first)
   const title = config().persona?.diaryTitle ?? '今日摘要'
-  console.log(`════════ ${title}（${since} ~ ${today()}）════════\n`)
+  console.log(`════════ ${title}（${since} ~ ${today}）════════\n`)
 
   // ① 叙事部分：解析日记
   let text = ''
@@ -74,7 +91,7 @@ if (cmd === 'show' || !cmd) {
     // 看过的：表格里日期匹配的
     const seenKey = Object.keys(sections).find((k) => k.includes('看过')) ?? ''
     const rows = (sections[seenKey] ?? []).filter((l) => l.startsWith('|') && !/^\|\s*-+/.test(l) && !l.includes('| 时间 |'))
-    const hit = rows.filter(r => {const date=r.match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0];return date && date>=since && date<=today()})
+    const hit = rows.filter(r => {const date=r.match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0];return date && date>=since && date<=today})
     console.log(`【看过 ${hit.length} 条】`)
     for (const r of hit) {
       const c = r.replace(/^\s*\||\|\s*$/g,'').split('|').map(s=>s.trim())
@@ -95,13 +112,12 @@ if (cmd === 'show' || !cmd) {
     // 2026-10-21 修（外部审计 #8）：账本里的 at 是 UTC ISO 串，直接 startsWith(本地日期)
     //   会把凌晨 0–8 点的发言算到"昨天"✗（quota.mjs 早就修过同一个坑，这里漏了）
     //   统一先把时间戳转成本地日期再比 ✓
-    const dayOf = (at) => new Date(at).toLocaleDateString('sv-SE')
-    const todayLog = (q.log ?? []).filter((x) => dayOf(x.at) === today())
+    const todayLog = (q.log ?? []).filter((x) => dayOf(new Date(x.at)) === today)
     const auto = todayLog.filter((x) => x.auto).length
     // q.daily 早就不写盘了（save() 只持久化 {log}）→ 显示 undefined 会误导 ✗
     const dailyCap = Number(q.daily ?? q.shareDaily ?? 0)
     console.log(`  共 ${todayLog.length} 条（自主 ${auto}${dailyCap ? '/' + dailyCap : ''}，主人授权 ${todayLog.length - auto}）` + (dailyCap ? '' : ' · 自主发言不设条数上限 ✓'))
-    for (const x of todayLog) console.log(`  · ${hhmm(x.at)}  ${x.type}${x.auto ? '（自主）' : ''}  ${x.target ?? ''}  ${x.note ?? ''}`)
+    for (const x of todayLog) console.log(`  · ${localStamp(x.at).slice(-5)}  ${x.type}${x.auto ? '（自主）' : ''}  ${x.target ?? ''}  ${x.note ?? ''}`)
     if (!todayLog.length) console.log('  （今天一条都没发）✓')
   } catch { console.log('  （还没有发言记录 —— 发第一条时 `quota record` 会自动建 quota.json）✓') }
 
@@ -111,7 +127,7 @@ if (cmd === 'show' || !cmd) {
   try { lines = fs.readFileSync(LOG, 'utf8').trim().split(/\r?\n/).filter(Boolean) } catch {}
   if (!lines.length) console.log('  （还没有事件记录 —— `diary log` 会往这里写）')
   for (const l of lines.slice(-6)) {
-    try { const e = JSON.parse(l); console.log(`  · ${String(e.at).slice(5, 16).replace('T', ' ')}  ${e.kind}  ${e.target ?? ''}  ${e.note ?? ''}`) } catch {}
+    try { const e = JSON.parse(l); console.log(`  · ${localStamp(e.at).slice(5)}  ${e.kind}  ${e.target ?? ''}  ${e.note ?? ''}`) } catch {}
   }
   console.log('\n（她是主动来找你的：自主发言后必须 notify_wechat —— 见 AGENTS.md「日子」一节）')
   process.exit(0)

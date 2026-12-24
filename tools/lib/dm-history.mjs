@@ -1,4 +1,4 @@
-import { exactJson } from './json-exact.mjs'
+import { exactJson, parseJsonExact } from './json-exact.mjs'
 import crypto from 'node:crypto'
 import { guardedFetch as fetch } from './traffic.mjs'
 import { apiGet, signWbi } from './bili-api.mjs'
@@ -8,7 +8,13 @@ export function normalizeMessage(row) {
   if(!Number.isFinite(ts)||ts<0||!sender)throw Error('私信历史消息缺少有效时间或发送者')
   const type=Number(row.msg_type ?? 1)
   let withdrawn=null
-  if(type===5){try{const v=JSON.parse(String(row.content));withdrawn=String(v?.msg_key ?? v?.msg_key_str ?? v)}catch{withdrawn=String(row.content??'')}}
+  if (type === 5) {
+    // Recall content is a second JSON document; its numeric key must survive intact too.
+    try {
+      const value = parseJsonExact(String(row.content))
+      withdrawn = String(value?.msg_key ?? value?.msg_key_str ?? value)
+    } catch { withdrawn = String(row.content ?? '') }
+  }
   let text=String(row.content??'')
   try {const j=JSON.parse(text);text=String(j.content??j.text??text)} catch {}
   const seq=String(row.msg_seqno??'')
