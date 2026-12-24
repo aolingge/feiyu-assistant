@@ -10,3 +10,6 @@
   - Four real-CLI regressions failed against the unmodified implementation (0/4): a neighboring >2^53 message was suppressed instead of the actual recalled message; two Europe/Berlin DST transitions produced incorrect bounds for a two-calendar-day range; diary tail --n 0 printed the entire synthetic event log.
   - All four regressions passed after the fixes (4/4). npm test passed in full: 177 passed, 0 failed or skipped (15.14 s). All 111 JS files passed the repository's CI-equivalent node --check, and git diff --check passed. Linux only; no Windows/Node 20/22 CI claim.
 - Next: review the isolated diff, avoid overlapping open PRs, and investigate only reproducible remaining issues using local synthetic inputs. No main update, deployment, release, CI edit or deletion.
+
+## 2026-12-25 — fix: preserve pending drafts through failed and concurrent edits
+- Reject corrupt queues and invalid inputs, atomically replace complete draft files, and serialize read/edit/replace using the existing process lock. Five reproduced defects repaired; 182/182 tests, 113 syntax checks and 8-way concurrent draft stress passed. All synthetic, no notifications, external network or real messages. Linux Node 24 only.

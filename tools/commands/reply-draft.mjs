@@ -14,7 +14,7 @@
 //   node reply-draft.mjs list [--json]
 //   node reply-draft.mjs drop <id>
 //   node reply-draft.mjs take <id>        （插件审批时用：取出参数并从队列删掉）
-import fs from 'node:fs'
+import { readDraftQueue, editDraftQueue } from '../lib/draft-queue.mjs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { execFile } from 'node:child_process'
@@ -35,33 +35,38 @@ for (let i = 1; i < argv.length; i += 1) {
   } else if (!opt._a) opt._a = argv[i]
 }
 
+const stateError = (error) => { console.error(error.message); process.exit(1) }
 const load = () => {
-  try { const j = JSON.parse(fs.readFileSync(FILE, 'utf8')); return { items: Array.isArray(j.items) ? j.items : [] } }
-  catch { return { items: [] } }
+  try { return readDraftQueue(FILE) } catch (error) { stateError(error) }
 }
-const save = (o) => { fs.mkdirSync(path.dirname(FILE), { recursive: true }); fs.writeFileSync(FILE, JSON.stringify(o, null, 2) + '\n') }
+const edit = (fn) => editDraftQueue(FILE, fn).catch(stateError)
 
 if (cmd === 'add') {
   const { oid, bvid, root, parent, who, message, src } = opt
-  if (!oid || !message) { console.error('需要 --oid 和 --message'); process.exit(2) }
-  if (!root || !parent) { console.error('回复要有 --root 和 --parent（坐标从 comment-digest 拿）'); process.exit(2) }
-  const text = String(message).trim()
+  for (const field of ['oid', 'root', 'parent', 'message']) {
+    if (typeof opt[field] !== 'string' || !opt[field].trim()) {
+      console.error('--' + field + ' 需要非空的值'); process.exit(2)
+    }
+  }
+  for (const field of ['bvid', 'who', 'src']) {
+    if (opt[field] === true) { console.error('--' + field + ' 需要值'); process.exit(2) }
+  }
+  const text = message.trim()
   if (text.length > 500) { console.error('草稿太长（>500），砍短'); process.exit(2) }
-  const db = load()
-  // 同一个 parent 不重复排队 ✓
-  if (db.items.some((x) => String(x.parent) === String(parent))) {
+  const item = await edit(db => {
+    if (db.items.some(x => String(x.parent) === parent)) return null
+    const draft = {
+      id: crypto.randomBytes(4).toString('hex'), at: new Date().toISOString(),
+      oid, bvid: bvid ?? '', root, parent, who: who ?? '', src: (src ?? '').slice(0, 300),
+      message: text,
+    }
+    db.items.push(draft)
+    return draft
+  })
+  if (!item) {
     console.log('（这个 parent 已经在队列里了，没重复加 ✓）')
     process.exit(0)
   }
-  const item = {
-    id: crypto.randomBytes(4).toString('hex'),
-    at: new Date().toISOString(),
-    oid: String(oid), bvid: bvid ? String(bvid) : '', root: String(root), parent: String(parent),
-    who: who ? String(who) : '', src: src ? String(src).slice(0, 300) : '',
-    message: text,
-  }
-  db.items.push(item)
-  save(db)
   console.log(`✓ 已进待审队列：${item.id} → ${item.who || '（对方）'} · ${text.length} 字`)
 
   // 2026-10-18 主人定：**需要审核的回复直接推送给主人** ✓（不做设置页 UI ✗）
@@ -82,7 +87,7 @@ if (cmd === 'add') {
 
 if (cmd === 'list') {
   const db = load()
-  if (argv.includes('--json')) { console.log(JSON.stringify(db, null, 2)); process.exit(0) }
+  if (argv.includes('--json')) { console.log(JSON.stringify({ items: db.items }, null, 2)); process.exit(0) }
   if (!db.items.length) { console.log('（队列是空的 ✓ 没有等审的回复）'); process.exit(0) }
   console.log(`待审 ${db.items.length} 条：`)
   for (const x of db.items) {
@@ -112,11 +117,11 @@ if (cmd === 'show') {
 if (cmd === 'drop' || cmd === 'take') {
   const id = opt._a
   if (!id) { console.error('用法: node reply-draft.mjs drop <id>'); process.exit(2) }
-  const db = load()
-  const hit = db.items.find((x) => x.id === id)
+  const hit = await edit(db => {
+    const i = db.items.findIndex(x => x.id === id)
+    return i < 0 ? null : db.items.splice(i, 1)[0]
+  })
   if (!hit) { console.error(`没有这个 id：${id}`); process.exit(2) }
-  db.items = db.items.filter((x) => x.id !== id)
-  save(db)
   if (cmd === 'take') console.log(JSON.stringify(hit))
   else console.log(`✓ 已删掉 ${id}`)
   process.exit(0)
