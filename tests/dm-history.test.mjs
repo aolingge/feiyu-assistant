@@ -84,3 +84,20 @@ test('baseline does not count old messages as fresh owner feedback',t=>{
  const b=box(t);b.put(page([row(2,1000),row(1,999)]));assert.equal(b.run('--baseline').status,0)
  assert.equal(b.read().lastIncoming,undefined)
 })
+
+test('numeric recall IDs keep all digits and do not hide an unrevoked neighboring DM', t => {
+  const kept = '9007199254740992', removed = '9007199254740993'
+  for (const content of ['{"msg_key":' + removed + '}', removed]) {
+    const b = box(t)
+    b.save({ owner: '222', lastSeen: 900 })
+    b.put(page([
+      { ...row(3, 1002), msg_type: 5, content },
+      { ...row(2, 1001), msg_key: removed },
+      { ...row(1, 1000), msg_key: kept },
+    ]))
+    const hit = b.peek()
+    assert.equal(hit.key, kept)
+    assert.equal(b.run('--ack', hit.receipt).status, 0)
+    assert.equal(b.run('--once', '--peek').status, 1)
+  }
+})
