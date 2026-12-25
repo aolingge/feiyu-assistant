@@ -46,6 +46,57 @@ function countOption(name, fallback, min) {
   process.exit(2)
 }
 
+// ENOENT is a normal first run. A read/parse failure leaves the report incomplete.
+let incomplete = false
+function problem(message) {
+  incomplete = true
+  console.error(message)
+}
+function readOptional(file) {
+  try { return fs.readFileSync(file, 'utf8') }
+  catch (error) {
+    if (error.code === 'ENOENT') return undefined
+    problem(`无法读取 ${path.basename(file)}，该部分数据不可用。`)
+    return null
+  }
+}
+function hasTimestamp(row) {
+  const at = row?.at
+  return (typeof at === 'string' || typeof at === 'number') && Number.isFinite(new Date(at).getTime())
+}
+function printRecentEvents(limit, empty, format) {
+  const text = readOptional(LOG)
+  if (text === null) return
+  const lines = (text ?? '').split(/\r?\n/).filter(line => line.trim())
+  if (!lines.length) { console.log(empty); return }
+  let skipped = 0
+  for (const line of lines.slice(-limit)) {
+    try {
+      const row = JSON.parse(line)
+      if (!hasTimestamp(row) || typeof row.kind !== 'string' || !row.kind.trim()) { skipped++; continue }
+      console.log(format(row))
+    } catch { skipped++ }
+  }
+  if (skipped) problem(`whale-log.jsonl：已跳过 ${skipped} 条无效事件；其余可读事件照常显示。`)
+}
+function printQuota(today) {
+  const text = readOptional(QUOTA)
+  if (text === null) return
+  if (text === undefined) { console.log('  （还没有发言记录 —— 发第一条时 `quota record` 会自动建 quota.json）✓'); return }
+  try {
+    const q = JSON.parse(text)
+    // An undated entry might belong to today; an exact total cannot be inferred.
+    if (!Array.isArray(q?.log) || !q.log.every(hasTimestamp)) throw new TypeError('invalid ledger')
+    const todayLog = q.log.filter(x => dayOf(new Date(x.at)) === today)
+    const auto = todayLog.filter(x => x.auto).length
+    const dailyCap = Number(q.daily ?? q.shareDaily ?? 0)
+    const details = todayLog.map(x => `  · ${localStamp(x.at).slice(-5)}  ${x.type ?? ''}${x.auto ? '（自主）' : ''}  ${x.target ?? ''}  ${x.note ?? ''}`)
+    console.log(`  共 ${todayLog.length} 条（自主 ${auto}${dailyCap ? '/' + dailyCap : ''}，主人授权 ${todayLog.length - auto}）` + (dailyCap ? '' : ' · 自主发言不设条数上限 ✓'))
+    for (const detail of details) console.log(detail)
+    if (!todayLog.length) console.log('  （今天一条都没发）✓')
+  } catch { problem('quota.json 中的发言记录格式无效，无法确认今天的总数。') }
+}
+
 if (cmd === 'log') {
   const kind = opt._a ?? 'event'
   fs.mkdirSync(path.dirname(LOG), { recursive: true })
@@ -57,14 +108,8 @@ if (cmd === 'log') {
 if (cmd === 'tail') {
   const n = countOption('n', 20, 0)
   if (n === 0) process.exit(0)
-  let lines = []
-  try { lines = fs.readFileSync(LOG, 'utf8').trim().split(/\r?\n/).filter(Boolean) } catch {}
-  if (!lines.length) { console.log('（还没有事件记录）'); process.exit(0) }
-  for (const l of lines.slice(-n)) {
-    try { const e = JSON.parse(l); console.log(`  ${localStamp(e.at)}  ${e.kind}  ${e.target ?? ''}  ${e.note ?? ''}`) }
-    catch { console.log('  ' + l) }
-  }
-  process.exit(0)
+  printRecentEvents(n, '（还没有事件记录）', e => `  ${localStamp(e.at)}  ${e.kind}  ${e.target ?? ''}  ${e.note ?? ''}`)
+  process.exit(incomplete ? 1 : 0)
 }
 
 if (cmd === 'show' || !cmd) {
@@ -78,8 +123,8 @@ if (cmd === 'show' || !cmd) {
   console.log(`════════ ${title}（${since} ~ ${today}）════════\n`)
 
   // ① 叙事部分：解析日记
-  let text = ''
-  try { text = fs.readFileSync(DIARY, 'utf8') } catch { console.log(`（读不到日记 ${DIARY}）`) }
+  const text = readOptional(DIARY)
+  if (text === undefined) console.log(`（读不到日记 ${DIARY}）`)
   if (text) {
     const sections = {}
     let cur = null
@@ -107,30 +152,13 @@ if (cmd === 'show' || !cmd) {
 
   // ② 发言账（她真的对外说了什么）
   console.log('\n【对外发言（今天）】')
-  try {
-    const q = JSON.parse(fs.readFileSync(QUOTA, 'utf8'))
-    // 2026-10-21 修（外部审计 #8）：账本里的 at 是 UTC ISO 串，直接 startsWith(本地日期)
-    //   会把凌晨 0–8 点的发言算到"昨天"✗（quota.mjs 早就修过同一个坑，这里漏了）
-    //   统一先把时间戳转成本地日期再比 ✓
-    const todayLog = (q.log ?? []).filter((x) => dayOf(new Date(x.at)) === today)
-    const auto = todayLog.filter((x) => x.auto).length
-    // q.daily 早就不写盘了（save() 只持久化 {log}）→ 显示 undefined 会误导 ✗
-    const dailyCap = Number(q.daily ?? q.shareDaily ?? 0)
-    console.log(`  共 ${todayLog.length} 条（自主 ${auto}${dailyCap ? '/' + dailyCap : ''}，主人授权 ${todayLog.length - auto}）` + (dailyCap ? '' : ' · 自主发言不设条数上限 ✓'))
-    for (const x of todayLog) console.log(`  · ${localStamp(x.at).slice(-5)}  ${x.type}${x.auto ? '（自主）' : ''}  ${x.target ?? ''}  ${x.note ?? ''}`)
-    if (!todayLog.length) console.log('  （今天一条都没发）✓')
-  } catch { console.log('  （还没有发言记录 —— 发第一条时 `quota record` 会自动建 quota.json）✓') }
+  printQuota(today)
 
   // ③ 事件流
   console.log('\n【最近事件】')
-  let lines = []
-  try { lines = fs.readFileSync(LOG, 'utf8').trim().split(/\r?\n/).filter(Boolean) } catch {}
-  if (!lines.length) console.log('  （还没有事件记录 —— `diary log` 会往这里写）')
-  for (const l of lines.slice(-6)) {
-    try { const e = JSON.parse(l); console.log(`  · ${localStamp(e.at).slice(5)}  ${e.kind}  ${e.target ?? ''}  ${e.note ?? ''}`) } catch {}
-  }
+  printRecentEvents(6, '  （还没有事件记录 —— `diary log` 会往这里写）', e => `  · ${localStamp(e.at).slice(5)}  ${e.kind}  ${e.target ?? ''}  ${e.note ?? ''}`)
   console.log('\n（她是主动来找你的：自主发言后必须 notify_wechat —— 见 AGENTS.md「日子」一节）')
-  process.exit(0)
+  process.exit(incomplete ? 1 : 0)
 }
 
 console.log('用法: node diary.mjs show [--days 1] | log <kind> [--target X] [--note "…"] | tail [--n 20]')

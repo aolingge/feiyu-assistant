@@ -68,3 +68,66 @@ test('diary tail zero or invalid counts cannot print the whole log', t => {
   const invalidDays = run('show', '--days', '0')
   assert.equal(invalidDays.status, 2); assert.equal(invalidDays.stdout, ''); assert.match(invalidDays.stderr, /--days/)
 })
+
+test('diary reports genuinely absent or empty audit files without errors', t => {
+  const { dsh, data, run } = diary(t, '2024-04-01T10:00:00Z')
+  const absent = run('show')
+  assert.equal(absent.status, 0, absent.stderr)
+  assert.match(absent.stdout, /还没有发言记录/)
+  assert.match(absent.stdout, /还没有事件记录/)
+  fs.writeFileSync(path.join(data, 'quota.json'), '{"log":[]}')
+  fs.writeFileSync(path.join(dsh, 'whale-log.jsonl'), '\r\n  \r\n')
+  const empty = run('show')
+  assert.equal(empty.status, 0, empty.stderr)
+  assert.match(empty.stdout, /今天一条都没发/)
+  assert.match(empty.stdout, /还没有事件记录/)
+})
+
+test('diary show does not turn unreadable audit files into a clean bill of health', t => {
+  const { dsh, data, run } = diary(t, '2024-04-01T10:00:00Z')
+  // Directory paths give a read failure without relying on process UID or chmod semantics.
+  fs.mkdirSync(path.join(data, 'quota.json'))
+  fs.mkdirSync(path.join(dsh, 'whale-log.jsonl'))
+  const show = run('show')
+  assert.equal(show.status, 1)
+  assert.match(show.stderr, /quota\.json/)
+  assert.match(show.stderr, /whale-log\.jsonl/)
+  assert.doesNotMatch(show.stdout, /还没有发言记录|今天一条都没发|还没有事件记录/)
+  const tail = run('tail')
+  assert.equal(tail.status, 1); assert.match(tail.stderr, /whale-log\.jsonl/)
+  assert.doesNotMatch(tail.stdout, /还没有事件记录/)
+  assert.equal(run('tail', '--n', '0').status, 0)
+})
+
+test('diary show distinguishes an invalid ledger from zero activity and still shows other sections', t => {
+  const { dsh, data, run } = diary(t, '2024-04-01T10:00:00Z')
+  fs.writeFileSync(path.join(dsh, 'whale-log.jsonl'), '{"at":"2024-04-01T10:00:00Z","kind":"unrelated-event"}\n')
+  for (const raw of ['{broken-test-marker', '{}', '{"log":{}}', '{"log":[null]}', '{"log":[{"at":"not-a-date"}]}']) {
+    fs.writeFileSync(path.join(data, 'quota.json'), raw)
+    const result = run('show')
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /quota\.json/)
+    assert.doesNotMatch(result.stdout + result.stderr, /broken-test-marker/)
+    assert.doesNotMatch(result.stdout, /还没有发言记录|今天一条都没发|共 0 条/)
+    assert.match(result.stdout, /unrelated-event/)
+  }
+})
+
+test('diary skips damaged event lines without echoing raw data or hiding valid neighbors', t => {
+  const { dsh, run } = diary(t, '2024-04-01T10:00:00Z')
+  const event = kind => JSON.stringify({ at: '2024-04-01T10:00:00Z', kind })
+  fs.writeFileSync(path.join(dsh, 'whale-log.jsonl'), [
+    event('first-event'), '{broken-test-marker', 'null', '{"kind":"bad-time","at":null}', event('last-event'),
+  ].join('\r\n') + '\r\n')
+  for (const cmd of ['show', 'tail']) {
+    const result = run(cmd)
+    assert.equal(result.status, 1)
+    assert.match(result.stdout, /first-event/); assert.match(result.stdout, /last-event/)
+    assert.match(result.stderr, /whale-log\.jsonl.*3/)
+    assert.doesNotMatch(result.stdout + result.stderr, /broken-test-marker|bad-time|undefined/)
+  }
+  // Old damaged records outside the requested window are not part of this tail.
+  const one = run('tail', '--n', '1')
+  assert.equal(one.status, 0, one.stderr); assert.equal(one.stderr, '')
+  assert.match(one.stdout, /last-event/); assert.doesNotMatch(one.stdout, /first-event/)
+})
