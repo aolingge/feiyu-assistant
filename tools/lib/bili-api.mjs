@@ -85,16 +85,25 @@ const isNav = (url) => {
 // 2026-10-22：BILI_NO_CACHE=1 → 关掉缓存与熔断（测试用；排障时也能强制走真网络）
 const noCacheEnv = () => process.env.BILI_NO_CACHE === "1"   // 每次调用时读（测试里会中途设）
 
-let lastRequestAt = 0
+const MIN_REQUEST_GAP_MS = 300
+let lastSettledAt
 let requestQueue = Promise.resolve()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-function throttle() {
+function withRequestSpacing(run) {
   const turn = requestQueue.then(async () => {
-    const gap = Date.now() - lastRequestAt
-    if (gap < 300) await sleep(300 - gap)
-    lastRequestAt = Date.now()
+    // Use elapsed time, not wall time. A late start, slow response, or failed
+    // request must never let a follower catch up by spending less than one gap.
+    if (lastSettledAt !== undefined) {
+      let remaining
+      while ((remaining = MIN_REQUEST_GAP_MS - (performance.now() - lastSettledAt)) > 0) {
+        await sleep(Math.ceil(remaining))
+      }
+    }
+    try { return await run() }
+    finally { lastSettledAt = performance.now() }
   })
-  requestQueue = turn.catch(() => {})
+  // Keep the queue usable after rejection without retaining a response payload.
+  requestQueue = turn.then(() => {}, () => {})
   return turn
 }
 
@@ -157,8 +166,13 @@ export async function apiGet(input, headers = {}, opts = {}) {
       url.search = signWbi(Object.fromEntries(url.searchParams), nav.data.wbi_img)
     }
 
-    // ③ 节流：两次请求至少隔 300ms（贴脸连打正是被限流的典型特征 ✗）
-    await throttle()
+    // Signing may read nav recursively. Complete it before entering the queue.
+    return await withRequestSpacing(dispatch)
+  } catch (error) {
+    return { code: -1, message: error.name === 'TimeoutError' ? '请求超时（30 秒）' : error.code === 'BILI_TRAFFIC_PAUSED' ? error.message : '请求失败（网络异常或 WBI 签名密钥无效）' }
+  }
+
+  async function dispatch() {
     if (biliHost && !noCacheEnv() && bannedUntilNow()) return stale() ?? { code: -412, message: 'B站风控退避中，请稍后重试' }
 
     logReq(false, url.pathname)
@@ -211,8 +225,6 @@ export async function apiGet(input, headers = {}, opts = {}) {
       }
     }
     return data
-  } catch (error) {
-    return { code: -1, message: error.name === 'TimeoutError' ? '请求超时（30 秒）' : error.code === 'BILI_TRAFFIC_PAUSED' ? error.message : '请求失败（网络异常或 WBI 签名密钥无效）' }
   }
 }
 

@@ -13,3 +13,10 @@
 
 ## 2026-12-25 — fix: preserve pending drafts through failed and concurrent edits
 - Reject corrupt queues and invalid inputs, atomically replace complete draft files, and serialize read/edit/replace using the existing process lock. Five reproduced defects repaired; 182/182 tests, 113 syntax checks and 8-way concurrent draft stress passed. All synthetic, no notifications, external network or real messages. Linux Node 24 only.
+
+## 2026-12-25 — Enforce minimum spacing between completed API requests
+
+- Base: `991dd06dfc88ba9c480ec016894a2a4c0171603a`. In-process reads now wait at least 300 ms after the preceding operation settles. Workers sharing a local guard wait one configured interval after the previous holder finishes, including on failure. An expired but not demonstrably dead holder cannot be replaced; after confirmed death, a full interval elapses before another dispatch. This trades speed for a conservative lower bound. Budgets, backoff, manual approvals, and duplicate-write protections are unchanged.
+- Eight deterministic synthetic regressions failed on untouched code and passed after the change on Linux Node 20.20.2, 22.24.0, and 24.24.0. Starting too early previously produced 180–230 ms against a 300 ms in-process minimum and 60 ms against a configured 100 ms shared minimum. The existing real-clock tests were not weakened and both passed twice more on each runtime.
+- Complete offline suite: 190/190 on each runtime, zero skipped; all 113 JavaScript files passed `node --check` on each. Tests used temporary homes, mock data, and an isolated network namespace with loopback only. No external account, message, or service was used.
+- The lock-readiness test retains its ten-second deadline. Separate synthetic controls confirmed that early exit and a still-running mock child give different failures without printing child output. This improves the next diagnosis; it does **not** establish why the earlier hosted Node 22 job failed. Candidate Windows was not run locally. Require fresh hosted checks on the reviewed PR head before merge.

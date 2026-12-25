@@ -61,13 +61,20 @@ test('killed real CLI releases lock; concurrent CLI fails without touching state
  const before=fs.readFileSync(b.state,'utf8'),ready=path.join(b.home,'ready'),preload=path.join(b.home,'hang.mjs')
  fs.writeFileSync(preload,`import fs from 'node:fs';globalThis.fetch=()=>{fs.writeFileSync(${JSON.stringify(ready)},'ready');return new Promise(()=>{setInterval(()=>{},1000)})}`)
  const child=spawn(process.execPath,[path.join(root,'tools/commands/dm-await.mjs'),'--peek','--json'],{env:{...b.env,NODE_OPTIONS:'--import='+pathToFileURL(preload)},stdio:'ignore'})
- t.after(()=>{if(child.exitCode===null)child.kill('SIGKILL')})
- const deadline=Date.now()+10000
- while(!fs.existsSync(ready)&&Date.now()<deadline)await new Promise(r=>setTimeout(r,25))
- assert.ok(fs.existsSync(ready),'child reached network under lock')
+ let stopped
+ const exited=new Promise(resolve=>{
+   child.once('error',()=>{stopped='spawn error';resolve()})
+   child.once('exit',(code,signal)=>{stopped=signal?'signal '+signal:'exit code '+code;resolve()})
+ })
+ t.after(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL')})
+ const deadline=performance.now()+10000
+ while(!stopped&&!fs.existsSync(ready)&&performance.now()<deadline)await new Promise(r=>setTimeout(r,25))
+ assert.ok(!stopped&&fs.existsSync(ready),stopped
+   ? 'mock child stopped before readiness: '+stopped
+   : 'mock child still running without its readiness marker after 10 s')
  const concurrent=b.run('--peek');assert.equal(concurrent.status,3);assert.match(concurrent.stderr,/锁不可用/)
  assert.equal(fs.readFileSync(b.state,'utf8'),before)
- const exited=new Promise(r=>child.once('exit',r));child.kill('SIGKILL');await exited
+ child.kill('SIGKILL');await exited
  fs.writeFileSync(b.state+'.lock','')
  const hit=b.peek();assert.equal(hit.key,'1');assert.equal(b.run('--ack',hit.receipt).status,0)
  assert.equal(b.run('--peek').status,1)

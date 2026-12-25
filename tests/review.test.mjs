@@ -74,3 +74,46 @@ test('third repeated HTTP risk response backs off for twenty minutes', async t =
   const ban=JSON.parse(fs.readFileSync(path.join(dataDir,'api-ban.json')))
   assert.equal(ban.streak,3);assert.ok(ban.until-now>=20*60000 && ban.until-now<20*60000+2000)
 })
+
+for (const outcome of ['success', 'sync-error', 'async-error']) {
+  test('queued API reads wait a full interval after delayed dispatch: ' + outcome, async t => {
+    const { apiGet: get } = await import('../tools/lib/bili-api.mjs?pacing=' + outcome)
+    const epoch = Date.now()
+    let clock = 0, stalled = false, finished
+    t.mock.method(Date, 'now', () => epoch + clock)
+    t.mock.method(performance, 'now', () => clock)
+    const realTimeout = globalThis.setTimeout
+    t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+      if (ms > 300) return realTimeout(callback, ms, ...args)
+      clock += ms
+      queueMicrotask(() => callback(...args))
+    })
+    const append = fs.appendFileSync
+    t.mock.method(fs, 'appendFileSync', (file, ...args) => {
+      if (!stalled && file === path.join(dataDir, 'api-requests.log')) {
+        stalled = true
+        clock += 120 // Delay between the original pacing claim and mock fetch.
+      }
+      return append(file, ...args)
+    })
+    const starts = []
+    const finish = () => {
+      clock += 50
+      finished = clock
+      if (outcome !== 'success') throw Error('synthetic stop')
+      return response({ value: 1 })
+    }
+    t.mock.method(globalThis, 'fetch', () => {
+      starts.push(clock)
+      if (starts.length !== 1) return response({ value: 2 })
+      return outcome === 'sync-error' ? finish() : Promise.resolve().then(finish)
+    })
+    const [first, second] = await Promise.all([1, 2].map(n => get('https://api.bilibili.com/x/test?id=' + n)))
+    assert.equal(first.code, outcome === 'success' ? 0 : -1)
+    assert.equal(second.data.value, 2)
+    assert.equal(stalled, true)
+    assert.equal(starts.length, 2)
+    assert.ok(starts[1] - starts[0] >= 300, 'start-to-start: ' + (starts[1] - starts[0]) + ' ms')
+    assert.ok(starts[1] - finished >= 300, 'finish-to-start: ' + (starts[1] - finished) + ' ms')
+  })
+}

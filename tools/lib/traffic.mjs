@@ -153,16 +153,34 @@ export function createTrafficGuard({ directory, transport = (...a) => globalThis
     }
     }
     let dispatched = false
+    function releaseSlot(s) {
+      if (s.active?.token !== requestToken) return
+      // The claim may have been persisted long before the transport started.
+      // Measure from completion on both paths; keep the claim until release.
+      if (dispatched) s.lastDispatch = Math.max(Number(s.lastDispatch ?? 0), now())
+      delete s.active
+    }
     try {
       await sleep(Math.max(0, reservation.slot-now()))
       options.signal?.throwIfAborted()
       for (;;) {
         const wait = await locked(s => {
           blocked(s, account)
-          if (s.active && Number(s.active.until)>now()) {
-            let dead=false
-            try { process.kill(s.active.pid,0) } catch(e) {dead=e.code==='ESRCH'}
-            if(!dead) return 100
+          if (s.active) {
+            let dead = false
+            if (Number.isSafeInteger(s.active.pid) && s.active.pid > 0) {
+              try { process.kill(s.active.pid, 0) } catch (e) { dead = e.code === 'ESRCH' }
+            }
+            if (!dead) {
+              if (Number(s.active.until) > now()) return 100
+              // An expired lease is not proof of death: a delayed live owner
+              // may still resume and dispatch. Fail closed instead of taking it.
+              throw new TrafficError('上一次请求尚未确认结束，本次停止；请稍后再试')
+            }
+            // Its precise finish time is unknown. Wait a full interval after
+            // observing its death, rather than reusing its old claim time.
+            delete s.active
+            s.lastDispatch = Math.max(Number(s.lastDispatch ?? 0), now())
           }
           const remaining = Math.max(0, Number(s.lastDispatch ?? 0)+cfg.minGapMs-now())
           if (!remaining) { s.lastDispatch=now();s.active={token:requestToken,pid:process.pid,until:now()+35000} }
@@ -187,7 +205,7 @@ export function createTrafficGuard({ directory, transport = (...a) => globalThis
       const retry = response.headers?.get('retry-after')
       const retryMs = retry ? (/^\d+(\.\d+)?$/.test(retry) ? Number(retry)*1000 : Math.max(0, Date.parse(retry)-now())) : 0
       await locked(s => {
-        if (s.active?.token===requestToken) delete s.active
+        releaseSlot(s)
         if (risk) {
           s.streak = Math.min(8, Number(s.streak ?? 0)+1)
           s.until = Math.max(Number(s.until??0),now()+Math.max(Number.isFinite(retryMs)?retryMs:0,Math.min(1800000,300000*2**(s.streak-1))))
@@ -204,7 +222,7 @@ export function createTrafficGuard({ directory, transport = (...a) => globalThis
       })
       return response
     } catch (e) {
-      await locked(s => { if(s.active?.token===requestToken)delete s.active; if (id) { if (!dispatched) delete s.operations[id]; else if (s.operations[id]) s.operations[id].status='unknown' } })
+      await locked(s => { releaseSlot(s); if (id) { if (!dispatched) delete s.operations[id]; else if (s.operations[id]) s.operations[id].status='unknown' } })
       if (dispatched && writing) throw new TrafficError(`发送结果不确定，已禁止自动重发。请回读核查；操作 ID：${id}`)
       throw e
     }
