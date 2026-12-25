@@ -162,3 +162,70 @@ test('every backend fetch caller imports the traffic wrapper',()=>{
   if(/\bfetch\(/.test(src))assert.match(src,/guardedFetch as fetch/,p)
  }
 })
+
+for (const outcome of ['success', 'sync-error', 'async-error']) {
+  test('shared spacing begins after release of a delayed request: ' + outcome, async t => {
+    const gap = 100
+    const s = setup(t, { minGapMs: gap })
+    const stateFile = path.join(s.directory, 'traffic-state.json')
+    const rename = fs.renameSync
+    let stalled = false
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      const result = rename(from, to)
+      if (!stalled && to === stateFile && JSON.parse(fs.readFileSync(to, 'utf8')).active) {
+        stalled = true
+        // Model slow storage after the first lease is timestamped but before dispatch.
+        s.advance(40)
+      }
+      return result
+    })
+    const starts = []
+    let finished
+    const finish = () => {
+      s.advance(35)
+      finished = s.time()
+      if (outcome !== 'success') throw Error('synthetic stop')
+      return ok()
+    }
+    const first = createTrafficGuard({ ...s.options, transport: () => {
+      starts.push(s.time())
+      return outcome === 'sync-error' ? finish() : Promise.resolve().then(finish)
+    } })
+    const next = createTrafficGuard({ ...s.options, transport: () => { starts.push(s.time()); return ok() } })
+    const run = first.fetch('https://api.bilibili.com/x/test?id=1')
+    if (outcome === 'success') await run
+    else await assert.rejects(run, /synthetic stop/)
+    await next.fetch('https://api.bilibili.com/x/test?id=2')
+    assert.equal(stalled, true)
+    assert.equal(starts.length, 2)
+    assert.ok(starts[1] - starts[0] >= gap, 'start-to-start: ' + (starts[1] - starts[0]) + ' ms')
+    assert.ok(starts[1] - finished >= gap, 'finish-to-start: ' + (starts[1] - finished) + ' ms')
+  })
+}
+
+for (const owner of ['live', 'dead']) {
+  test('shared spacing begins safely after an expired ' + owner + ' lease', async t => {
+    const gap = 100
+    const s = setup(t, { minGapMs: gap }), observed = s.time()
+    const active = { token: 'previous', pid: 12345, until: observed - 1 }
+    fs.writeFileSync(path.join(s.directory, 'traffic-state.json'),
+      JSON.stringify({ active, lastDispatch: observed - 35001 }))
+    t.mock.method(process, 'kill', (pid, signal) => {
+      assert.equal(pid, active.pid)
+      assert.equal(signal, 0)
+      if (owner === 'dead') throw Object.assign(Error('no such mock process'), { code: 'ESRCH' })
+      return true
+    })
+    let start
+    const guard = createTrafficGuard({ ...s.options, transport: () => { start = s.time(); return ok() } })
+    const run = guard.fetch('https://api.bilibili.com/x/test')
+    if (owner === 'live') {
+      await assert.rejects(run, e => e.code === 'BILI_TRAFFIC_PAUSED')
+      assert.equal(start, undefined)
+      assert.deepEqual(guard.status().active, active)
+    } else {
+      await run
+      assert.ok(start - observed >= gap, 'time since observing dead owner: ' + (start - observed) + ' ms')
+    }
+  })
+}
